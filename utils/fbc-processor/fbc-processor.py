@@ -508,6 +508,11 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
+    if args.use_existing_digests and args.expected_bundle_digest:
+        parser.error('--expected-bundle-digest cannot be combined with --use-existing-digests: '
+                     'the existing-digests path reads the bundle image from catalog-patch.yaml '
+                     'and would silently ignore the pin')
+
     if args.operation.lower() == 'catalog-patch':
         processor = fbc_processor(build_config_path=args.build_config_path, catalog_yaml_path=args.catalog_yaml_path, patch_yaml_path=args.patch_yaml_path, single_bundle_path=args.single_bundle_path, output_file_path=args.output_file_path, push_pipeline_operation=args.push_pipeline_operation, push_pipeline_yaml_path=args.push_pipeline_yaml_path, purge_bundles=args.purge_bundles)
         processor.patch_catalog_yaml()

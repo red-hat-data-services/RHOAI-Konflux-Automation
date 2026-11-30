@@ -27,6 +27,8 @@ test_fbc_processor_script_regression.py).
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -296,3 +298,42 @@ class TestExpectedDigestPin:
         images = read_output_images(output)
         # name derivation strips the -rhel9 suffix: odh-rhel9-operator -> ODH_OPERATOR
         assert images['RELATED_IMAGE_ODH_OPERATOR_IMAGE'] == f'quay.io/rhoai/odh-rhel9-operator@{STALE_DIGEST}'
+
+
+class TestCliFlagValidation:
+    """CLI-level validation of the --expected-bundle-digest flag (subprocess)."""
+
+    def test_expected_digest_rejected_with_use_existing_digests(self):
+        """
+        --use-existing-digests reads the bundle image from catalog-patch.yaml
+        and never consults the pin, so combining the two would silently drop
+        it. The CLI must reject the combination at parse time (exit 2) before
+        any operation runs.
+        """
+        result = subprocess.run(
+            [sys.executable, SCRIPT_PATH,
+             '-op', 'extract-snapshot-images',
+             '--use-existing-digests',
+             '--expected-bundle-digest', 'sha256:' + 'a' * 64],
+            capture_output=True, text=True,
+        )
+
+        assert result.returncode == 2, (
+            f'expected argparse rejection, got:\n{result.stdout}\n{result.stderr}'
+        )
+        assert 'cannot be combined with --use-existing-digests' in result.stderr
+
+    def test_expected_digest_alone_is_accepted_at_parse_time(self):
+        """
+        The flag on its own must still parse (the run then fails later on
+        missing input files, not on argument validation).
+        """
+        result = subprocess.run(
+            [sys.executable, SCRIPT_PATH,
+             '-op', 'extract-snapshot-images',
+             '--expected-bundle-digest', 'sha256:' + 'a' * 64],
+            capture_output=True, text=True,
+        )
+
+        assert result.returncode != 2, 'flag alone must not be rejected by argparse'
+        assert 'cannot be combined' not in result.stderr

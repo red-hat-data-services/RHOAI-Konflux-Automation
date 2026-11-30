@@ -443,3 +443,50 @@ class TestPatchCatalog:
 
         # Must NOT raise — purge is explicit and happens after validation
         processor.patch_catalog()
+
+
+    def test_rerun_with_same_purge_on_dangling_output_does_not_exit(self, processor_factory, tmp_path):
+        """
+        Re-run against the output of a previous explicit purge: the input
+        catalog already lacks the purged bundle but still carries its channel
+        reference (dangling by design), and the operator supplies the same
+        --purge-bundles request. Validation must exempt the requested purge
+        name and let the run complete — previously it exited before the
+        purge was applied.
+        """
+        new_bundle = 'rhods-operator.3.5.0-ea.2'
+        purged_bundle = 'rhods-operator.2.25.6'
+        catalog_docs = [
+            make_package(),
+            # dangling reference to the previously purged bundle, by design
+            make_channel('fast', [new_bundle, purged_bundle]),
+            make_bundle(new_bundle, 'registry.redhat.io/rhoai/odh-operator-bundle@sha256:new'),
+        ]
+        sbc_docs = make_sbc_docs(bundle_name=new_bundle)
+        patch_dict = make_patch_dict(entry_name=new_bundle)
+        paths = setup_processor_files(tmp_path, catalog_docs=catalog_docs,
+                                      sbc_docs=sbc_docs, patch_dict=patch_dict)
+        processor, _ = processor_factory(paths=paths, purge_bundles=purged_bundle)
+
+        # Must NOT raise — the purge request exempts the dangling reference
+        processor.patch_catalog()
+
+    def test_existing_bundle_path_validates_dangling_references(self, processor_factory, tmp_path):
+        """
+        The SBC bundle already exists in the input catalog (patching skipped),
+        but a channel references a bundle that is missing and was NOT
+        requested for purge. The early-return path must still validate and
+        exit instead of writing the dangling reference to the output.
+        """
+        existing_bundle = 'rhods-operator.3.5.0-ea.1'
+        catalog_docs = [
+            make_package(),
+            make_channel('fast', [existing_bundle, 'rhods-operator.2.25.6']),
+            make_bundle(existing_bundle, 'registry.redhat.io/rhoai/odh-operator-bundle@sha256:abc123'),
+            # rhods-operator.2.25.6 bundle absent -> dangling reference
+        ]
+        paths = setup_processor_files(tmp_path, catalog_docs=catalog_docs)
+        processor, _ = processor_factory(paths=paths, purge_bundles='')
+
+        with pytest.raises(SystemExit):
+            processor.patch_catalog()

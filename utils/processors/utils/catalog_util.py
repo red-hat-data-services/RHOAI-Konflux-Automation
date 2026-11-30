@@ -119,7 +119,8 @@ def purge_orphan_bundles(catalog_dict: defaultdict) -> List[str]:
     return orphan_bundles
 
 
-def validate_channel_bundle_references(catalog_dict: defaultdict) -> Dict[str, List[str]]:
+def validate_channel_bundle_references(catalog_dict: defaultdict,
+                                        exempt_bundles: Optional[Set[str]] = None) -> Dict[str, List[str]]:
     """
     Verify every bundle referenced by a channel entry has a corresponding
     olm.bundle definition in the catalog.
@@ -131,16 +132,21 @@ def validate_channel_bundle_references(catalog_dict: defaultdict) -> Dict[str, L
 
     Args:
         catalog_dict: Catalog structure (read-only check).
+        exempt_bundles: Bundle names to ignore when missing — bundles whose
+            removal was explicitly requested via --purge-bundles deliberately
+            leave dangling channel references, and a re-run against such
+            output must not report them.
 
     Returns:
         Dict mapping missing bundle names to the list of channels that
         reference them. Empty dict when every reference is satisfied.
     """
+    exempt = exempt_bundles or set()
     bundle_names: Set[str] = set(catalog_dict[CONSTANTS.OLM_BUNDLE_SCHEMA].keys())
     missing: Dict[str, List[str]] = {}
     for channel_name, channel_obj in catalog_dict[CONSTANTS.OLM_CHANNEL_SCHEMA].items():
         for entry in channel_obj['entries']:
-            if entry['name'] not in bundle_names:
+            if entry['name'] not in bundle_names and entry['name'] not in exempt:
                 missing.setdefault(entry['name'], []).append(channel_name)
 
     if missing:
