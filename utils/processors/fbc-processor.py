@@ -187,9 +187,11 @@ class fbc_processor:
           4. Add the bundle to the catalog
           5. Merge/reset olm.package and olm.channels from catalog-patch.yaml
           6. Remove orphan bundles (bundles not referenced by any channel)
-          7. Purge explicitly named bundles (optional, via --purge-bundles)
+          7. Validate that every channel entry references an existing bundle
+          8. Purge explicitly named bundles (optional, via --purge-bundles)
 
-        Steps 3-6 are skipped if the bundle already exists; explicit purges still run.
+        Steps 3-6 are skipped if the bundle already exists; explicit purges and
+        the channel-reference validation still run on both paths.
 
         Modifies self.catalog_dict in-place.
         """
@@ -207,9 +209,13 @@ class fbc_processor:
         LOGGER.info(f"  Bundle from SBC: {bundle_name}")
 
         # Step 2: Skip catalog patching if this bundle already exists.
+        # Explicit purges and the channel-reference validation still run —
+        # a pre-existing dangling reference must not flow to the output just
+        # because the current bundle needs no patching.
         if bundle_name in self.catalog_dict[CONSTANTS.OLM_BUNDLE_SCHEMA]:
             LOGGER.warning(f"  Bundle {bundle_name} already exists in catalog — SKIPPING PATCH.")
             self._purge_requested_bundles()
+            self._validate_channel_references()
             return
 
         # Step 3: Apply registry/repo replacement to the bundle image
@@ -229,15 +235,42 @@ class fbc_processor:
         LOGGER.info("  Purging orphan bundles...")
         orphan_bundles = catalog_util.purge_orphan_bundles(self.catalog_dict)
 
-        # Step 7: Purge explicitly named bundles via --purge-bundles.
+        # Step 7: Validate that every channel entry references an existing bundle.
+        # Runs BEFORE explicit purges (step 8); --purge-bundles names are exempt
+        # because their removal deliberately leaves dangling channel references
+        # for the operator to clean up separately.
+        self._validate_channel_references()
+
+        # Step 8: Purge explicitly named bundles via --purge-bundles.
         # Only removes olm.bundle entries — does NOT remove references from channel entries
         self._purge_requested_bundles(orphan_bundles)
 
         LOGGER.info("Catalog patched successfully.")
 
+    def _requested_purge_names(self) -> list:
+        """Normalized --purge-bundles names (split, trimmed, empties dropped)."""
+        return [name.strip() for name in self.purge_bundles.split(",") if name.strip()]
+
+    def _validate_channel_references(self) -> None:
+        """
+        Abort unless every channel entry references an existing olm.bundle.
+
+        Bundles named in --purge-bundles are exempt: their removal deliberately
+        leaves a dangling channel reference for the operator to clean up
+        separately, and a re-run against such output (with the same purge
+        request) must not fail before the purge is applied.
+        """
+        LOGGER.info("  Validating channel bundle references...")
+        missing = catalog_util.validate_channel_bundle_references(
+            self.catalog_dict, exempt_bundles=set(self._requested_purge_names())
+        )
+        if missing:
+            LOGGER.error("Aborting: catalog would contain dangling channel references.")
+            sys.exit(1)
+
     def _purge_requested_bundles(self, already_purged=None) -> None:
         """Apply --purge-bundles and report names absent from the catalog."""
-        requested = [name.strip() for name in self.purge_bundles.split(",") if name.strip()]
+        requested = self._requested_purge_names()
         if not requested:
             return
 
