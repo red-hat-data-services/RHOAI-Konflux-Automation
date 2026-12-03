@@ -46,6 +46,14 @@ catalog:
 11. Purge tolerance under the dangling-reference guard: an explicitly
     purged bundle leaves a dangling channel reference on purpose, and the
     CLI must still exit 0 and write the output.
+12. --build-type nightly skips the registry/repo replacement entirely: the
+    bundle's image and relatedImages keep their quay.io pull spec, because
+    a nightly bundle was pushed minutes earlier and only exists there —
+    rewriting it to registry.redhat.io produces a reference nothing ever
+    pushed (RHOAI 2.25 nightly operator installs, Jenkins
+    rhoai-vllm-nvidia-1gpu #74/#76, #80: CRI-O "manifest unknown", OLM
+    bundle-unpack never produces a CSV). Default/no-flag behavior (every
+    existing caller, scenario 1 above) is unchanged.
 
 The script filename contains a dash, so it cannot be imported as a regular
 module — hence the subprocess CLI approach, which is also closer to how the
@@ -192,7 +200,7 @@ def setup_fixtures(tmp_path, base_docs, sbc_bundle, patch, sbc_channel='stable-2
     return paths
 
 
-def run_catalog_patch(paths, purge='', push_op='enable'):
+def run_catalog_patch(paths, purge='', push_op='enable', build_type=''):
     """Invoke the script via CLI exactly like the production workflow does."""
     cmd = [
         sys.executable, SCRIPT_PATH, '-op', 'catalog-patch',
@@ -206,6 +214,8 @@ def run_catalog_patch(paths, purge='', push_op='enable'):
     ]
     if purge:
         cmd += ['--purge-bundles', purge]
+    if build_type:
+        cmd += ['--build-type', build_type]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -516,4 +526,47 @@ class TestCatalogPatchCli:
         assert 'rhods-operator.2.25.13' not in bundles
         assert 'rhods-operator.2.25.13' in channels['stable-2.25'], (
             'the deliberately dangling reference must be kept in the output'
+        )
+
+    def test_scenario_12_nightly_build_type_skips_registry_rewrite(self, tmp_path):
+        """
+        --build-type nightly: the new bundle's image and its relatedImages
+        entry must keep their quay.io pull spec untouched. A nightly bundle
+        was pushed minutes earlier and only exists on quay.io — rewriting it
+        to registry.redhat.io (scenario 1's default behavior) produces a
+        reference nothing ever pushed, which is exactly what broke RHOAI
+        2.25 nightly operator installs (Jenkins rhoai-vllm-nvidia-1gpu
+        #74/#76, #80: CRI-O "manifest unknown", OLM bundle-unpack never
+        produces a CSV).
+        """
+        paths = setup_fixtures(tmp_path, base_docs_new_bundle(), 'rhods-operator.2.25.14', patch_adds_2_25_14())
+        result = run_catalog_patch(paths, build_type='nightly')
+
+        assert result.returncode == 0, f'CLI failed:\n{result.stdout}\n{result.stderr}'
+        _, bundles, channels, _ = read_output(paths['output'])
+        assert 'rhods-operator.2.25.14' in bundles, 'new bundle must still be added'
+        assert 'rhods-operator.2.25.14' in channels['stable-2.25'], 'channel entry must still be merged'
+        assert bundles['rhods-operator.2.25.14']['image'].startswith('quay.io/rhoai/'), (
+            'nightly build must NOT rewrite the bundle image to the production registry'
+        )
+        for ri in bundles['rhods-operator.2.25.14']['relatedImages']:
+            if ri.get('name') in ('', 'operator'):
+                assert ri['image'].startswith('quay.io/'), (
+                    'nightly build must NOT rewrite relatedImages to the production registry'
+                )
+
+    def test_scenario_1_default_build_type_is_unaffected(self, tmp_path):
+        """
+        Explicit regression guard, independent of scenario 1: passing no
+        --build-type at all (every real caller today) must still rewrite to
+        the production registry — the nightly opt-in must not change
+        default behavior for anyone who hasn't asked for it.
+        """
+        paths = setup_fixtures(tmp_path, base_docs_new_bundle(), 'rhods-operator.2.25.14', patch_adds_2_25_14())
+        result = run_catalog_patch(paths)
+
+        assert result.returncode == 0, f'CLI failed:\n{result.stdout}\n{result.stderr}'
+        _, bundles, _, _ = read_output(paths['output'])
+        assert bundles['rhods-operator.2.25.14']['image'].startswith('registry.redhat.io/rhoai/'), (
+            'default (no --build-type) behavior must remain the production-registry rewrite'
         )

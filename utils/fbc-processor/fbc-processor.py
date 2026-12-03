@@ -15,7 +15,7 @@ class fbc_processor:
     # Channel names that are reset from patch (no merge with base catalog).
     RESET_CHANNELS = {'beta'}
 
-    def __init__(self, build_config_path:str, catalog_yaml_path:str, patch_yaml_path:str, single_bundle_path:str, output_file_path:str, push_pipeline_operation:str, push_pipeline_yaml_path:str, purge_bundles:str):
+    def __init__(self, build_config_path:str, catalog_yaml_path:str, patch_yaml_path:str, single_bundle_path:str, output_file_path:str, push_pipeline_operation:str, push_pipeline_yaml_path:str, purge_bundles:str, build_type:str='ci'):
         self.build_config_path = build_config_path
         self.catalog_yaml_path = catalog_yaml_path
         self.patch_yaml_path = patch_yaml_path
@@ -30,6 +30,11 @@ class fbc_processor:
         self.push_pipeline_operation = push_pipeline_operation
         self.push_pipeline_yaml_path = push_pipeline_yaml_path
         self.push_pipeline_dict = ruyaml.load(open(self.push_pipeline_yaml_path), Loader=ruyaml.RoundTripLoader, preserve_quotes=True)
+        # 'nightly' means this bundle was pushed minutes ago and exists only
+        # on quay.io — apply_replacement() must leave it alone rather than
+        # rewrite it to a registry.redhat.io pull spec nothing ever pushed.
+        # Default 'ci' keeps every existing caller's behavior unchanged.
+        self.build_type = build_type
 
     def parse_catalog_yaml(self):
         # objs = yaml.safe_load_all(open(self.catalog_yaml_path))
@@ -139,7 +144,12 @@ class fbc_processor:
 
 
     def apply_replacement(self, value:str):
-        if value:
+        # A nightly bundle was pushed minutes ago and exists only on
+        # quay.io; rewriting its pull spec to registry.redhat.io produces a
+        # reference nothing ever pushed there. Real releases (build_type
+        # 'ci', the default) go through this unchanged — by the time their
+        # catalog is built, the image has already been mirrored.
+        if value and self.build_type.lower() != 'nightly':
             for replacement in self.build_config['config']['replacements']:
                 intermediate_registry = replacement['registry']
                 for old, new in replacement['repo_mappings'].items():
@@ -514,7 +524,7 @@ if __name__ == '__main__':
                      'and would silently ignore the pin')
 
     if args.operation.lower() == 'catalog-patch':
-        processor = fbc_processor(build_config_path=args.build_config_path, catalog_yaml_path=args.catalog_yaml_path, patch_yaml_path=args.patch_yaml_path, single_bundle_path=args.single_bundle_path, output_file_path=args.output_file_path, push_pipeline_operation=args.push_pipeline_operation, push_pipeline_yaml_path=args.push_pipeline_yaml_path, purge_bundles=args.purge_bundles)
+        processor = fbc_processor(build_config_path=args.build_config_path, catalog_yaml_path=args.catalog_yaml_path, patch_yaml_path=args.patch_yaml_path, single_bundle_path=args.single_bundle_path, output_file_path=args.output_file_path, push_pipeline_operation=args.push_pipeline_operation, push_pipeline_yaml_path=args.push_pipeline_yaml_path, purge_bundles=args.purge_bundles, build_type=args.build_type)
         processor.patch_catalog_yaml()
     elif args.operation.lower() == 'extract-snapshot-images':
         processor = snapshot_processor(snapshot_json_path=args.snapshot_json_path, output_file_path=args.output_file_path, image_filter=args.image_filter, rhoai_version=args.rhoai_version, build_config_path=args.build_config_path, catalog_build_args_file_path=args.catalog_build_args_file_path, build_type=args.build_type, patch_yaml_path=args.patch_yaml_path, expected_bundle_digest=args.expected_bundle_digest or '')
