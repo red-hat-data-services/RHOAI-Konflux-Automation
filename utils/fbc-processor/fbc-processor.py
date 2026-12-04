@@ -10,6 +10,25 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 import base64
 import sys
 import time
+from email.utils import parsedate_to_datetime
+
+
+def tag_sort_key(tag):
+    """Numeric recency key for a quay tag entry (higher == newer).
+
+    quay returns start_ts (epoch seconds) on tag entries; last_modified is an
+    RFC 1123 string ("Fri, 04 Dec 2026 09:25:49 -0000") whose weekday prefix
+    makes lexicographic comparison wrong across weekdays ("Thu" > "Fri").
+    """
+    ts = tag.get('start_ts')
+    if ts is None:
+        try:
+            ts = parsedate_to_datetime(tag['last_modified']).timestamp()
+        except (KeyError, TypeError, ValueError):
+            ts = 0
+    return ts
+
+
 class fbc_processor:
     PRODUCTION_REGISTRY = 'registry.redhat.io'
     # Channel names that are reset from patch (no merge with base catalog).
@@ -304,11 +323,15 @@ class snapshot_processor:
                 if not tags:
                     print(f'no tags found for {repo}')
 
-                # Sort tags by last_modified (newest first) so we always pick
-                # the most recent signed image, not whichever appears first in
-                # quay's response. This prevents picking up a stale on-push
-                # build when the on-schedule nightly build is the intended one.
-                tags = sorted(tags, key=lambda t: t.get('last_modified', ''), reverse=True)
+                # Sort tags newest-first so we always pick the most recent
+                # signed image, not whichever appears first in quay's response.
+                # Quay's last_modified is an RFC 1123 string ("Fri, 04 Dec
+                # 2026 ...") that starts with the weekday name, so sorting it
+                # lexicographically orders by weekday ("Thu" > "Fri") and
+                # silently prefers stale images from "later" weekdays. Sort by
+                # the numeric start_ts epoch instead, falling back to parsing
+                # last_modified for entries that lack start_ts.
+                tags = sorted(tags, key=tag_sort_key, reverse=True)
 
                 for tag in tags:
                     sig_tag = f'{tag["manifest_digest"].replace(":", "-")}.sig'

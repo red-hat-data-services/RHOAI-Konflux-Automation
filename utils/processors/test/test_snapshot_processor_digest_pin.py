@@ -300,6 +300,63 @@ class TestExpectedDigestPin:
         assert images['RELATED_IMAGE_ODH_OPERATOR_IMAGE'] == f'quay.io/rhoai/odh-rhel9-operator@{STALE_DIGEST}'
 
 
+class TestNewestSignedSelection:
+    """Newest-signed selection must order by real time, not weekday-prefixed strings.
+
+    quay's last_modified is an RFC 1123 string ("Fri, 04 Dec 2026 ...") whose
+    weekday prefix breaks lexicographic sorting across weekday boundaries
+    ("Thu" > "Fri"): a Friday image loses to Thursday's. Incident: rhoai-3.5,
+    2026-12-04 — the on-push 3.5.6 bundle (Fri 08:31, signed 08:32) was
+    skipped in favor of Thursday's 3.5.5 nightly because "Thu, 03 Dec ..."
+    sorts above "Fri, 04 Dec ...", so Process FBC Fragment kept failing with
+    dangling channel references although the new bundle was already tagged
+    and signed (RHOAI-139098).
+    """
+
+    def test_newest_signed_wins_across_weekday_boundary(self, tmp_path):
+        """Both signed, no pin: Friday's image must beat Thursday's."""
+        processor, module, output, _ = setup_snapshot_processor(tmp_path)
+        tags = [make_tag(STALE_DIGEST, 'Thu, 03 Dec 2026 23:45:02 -0000'),
+                make_tag(FRESH_DIGEST, 'Fri, 04 Dec 2026 08:31:35 -0000')]
+        calls = install_fake_quay(module, get_tags=lambda: tags,
+                                  get_signed_digests=lambda: {STALE_DIGEST, FRESH_DIGEST})
+        sleeps = []
+        run_get_all_latest_images(processor, sleeps=sleeps)
+
+        images = read_output_images(output)
+        assert images['RELATED_IMAGE_ODH_OPERATOR_BUNDLE_IMAGE'] == f'quay.io/rhoai/odh-operator-bundle@{FRESH_DIGEST}'
+        assert calls['get_git_labels'] == [FRESH_DIGEST], 'git labels must come from the selected (newest signed) digest'
+
+    def test_start_ts_epoch_is_preferred_sort_key(self, tmp_path):
+        """start_ts (epoch seconds) must drive the order when present, even in
+        the wrong input order — sorting, not quay response order, picks."""
+        processor, module, output, _ = setup_snapshot_processor(tmp_path)
+        thursday = make_tag(STALE_DIGEST, 'Thu, 03 Dec 2026 23:45:02 -0000')
+        thursday['start_ts'] = 1796346302
+        friday = make_tag(FRESH_DIGEST, 'Fri, 04 Dec 2026 08:31:35 -0000')
+        friday['start_ts'] = 1796397095
+        install_fake_quay(module, get_tags=lambda: [thursday, friday],
+                          get_signed_digests=lambda: {STALE_DIGEST, FRESH_DIGEST})
+
+        run_get_all_latest_images(processor, sleeps=[])
+
+        images = read_output_images(output)
+        assert images['RELATED_IMAGE_ODH_OPERATOR_BUNDLE_IMAGE'] == f'quay.io/rhoai/odh-operator-bundle@{FRESH_DIGEST}'
+
+    def test_unsigned_newest_falls_back_to_older_signed(self, tmp_path):
+        """Newest entry unsigned: fall back to the newest signed (Thursday)."""
+        processor, module, output, _ = setup_snapshot_processor(tmp_path)
+        tags = [make_tag(FRESH_DIGEST, 'Fri, 04 Dec 2026 08:31:35 -0000'),
+                make_tag(STALE_DIGEST, 'Thu, 03 Dec 2026 23:45:02 -0000')]
+        install_fake_quay(module, get_tags=lambda: tags,
+                          get_signed_digests=lambda: {STALE_DIGEST})
+
+        run_get_all_latest_images(processor, sleeps=[])
+
+        images = read_output_images(output)
+        assert images['RELATED_IMAGE_ODH_OPERATOR_BUNDLE_IMAGE'] == f'quay.io/rhoai/odh-operator-bundle@{STALE_DIGEST}'
+
+
 class TestCliFlagValidation:
     """CLI-level validation of the --expected-bundle-digest flag (subprocess)."""
 
