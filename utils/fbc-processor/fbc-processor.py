@@ -10,6 +10,28 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 import base64
 import sys
 import time
+from email.utils import parsedate_to_datetime
+
+
+def tag_sort_key(tag: dict) -> float:
+    """Numeric recency key for a quay tag entry (higher == newer).
+
+    quay returns start_ts (epoch seconds) on tag entries; last_modified is an
+    RFC 1123 string ("Fri, 04 Dec 2026 09:25:49 -0000") whose weekday prefix
+    makes lexicographic comparison wrong across weekdays ("Thu" > "Fri").
+    """
+    ts = tag.get('start_ts')
+    if ts is not None:
+        return float(ts)
+    lm = tag.get('last_modified', '')
+    if lm:
+        try:
+            return parsedate_to_datetime(lm).timestamp()
+        except (KeyError, TypeError, ValueError):
+            pass
+    return 0.0
+
+
 class fbc_processor:
     PRODUCTION_REGISTRY = 'registry.redhat.io'
     # Channel names that are reset from patch (no merge with base catalog).
@@ -304,11 +326,19 @@ class snapshot_processor:
                 if not tags:
                     print(f'no tags found for {repo}')
 
-                # Sort tags by last_modified (newest first) so we always pick
-                # the most recent signed image, not whichever appears first in
-                # quay's response. This prevents picking up a stale on-push
-                # build when the on-schedule nightly build is the intended one.
-                tags = sorted(tags, key=lambda t: t.get('last_modified', ''), reverse=True)
+                # Sort tags by actual modification time (newest first) so we always
+                # pick the most recent signed image, not whichever appears first in
+                # quay's response. This prevents picking up a stale on-push build
+                # when the on-schedule nightly build is the intended one.
+                #
+                # Sort on the epoch value, never on the last_modified string: quay
+                # returns RFC 1123 ("Fri, 04 Dec 2026 09:25:49 -0000"), which starts
+                # with the weekday name, so a lexicographic sort orders by weekday
+                # spelling instead of by date ('Thu' > 'Fri' > 'Wed'). On a Friday
+                # that ranks every Thursday tag above the fresh Friday ones and the
+                # processor pins a stale image (rhoai-3.5.6 / rhoai-2.25.15
+                # z-stream onboarding, 2026-12-04).
+                tags = sorted(tags, key=tag_sort_key, reverse=True)
 
                 for tag in tags:
                     sig_tag = f'{tag["manifest_digest"].replace(":", "-")}.sig'
