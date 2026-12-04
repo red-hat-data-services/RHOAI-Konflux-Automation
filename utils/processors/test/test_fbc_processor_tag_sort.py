@@ -22,6 +22,12 @@ The fix: sort on an epoch value via the module-level tag_sort_key(), which
 prefers Quay's start_ts (epoch seconds) and falls back to parsing
 last_modified with email.utils.parsedate_to_datetime.
 
+That fallback carries a second timezone hazard, covered by
+TestNaiveFallbackIsNormalisedToUtc: RFC 2822 reads the "-0000" Quay emits as
+"offset unknown", so parsedate_to_datetime() returns a *naive* datetime whose
+.timestamp() is resolved against the runner's local timezone. tag_sort_key()
+pins such values to UTC so the key does not drift off a non-UTC runner.
+
 The script filename contains a dash, so it cannot be imported as a regular
 module; it is loaded by path via importlib (same pattern as
 test_fbc_processor_script_regression.py).
@@ -30,7 +36,10 @@ test_fbc_processor_script_regression.py).
 import importlib.util
 import json
 import os
+import time
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -47,6 +56,11 @@ FRI_DIGEST = 'sha256:' + 'b' * 64
 # 'Thu, ...' sorts ABOVE 'Fri, ...' as a plain string even though it is a day older.
 THU_LAST_MODIFIED = 'Thu, 03 Dec 2026 23:59:00 -0000'
 FRI_LAST_MODIFIED = 'Fri, 04 Dec 2026 09:25:49 -0000'
+
+# FRI_LAST_MODIFIED as a UTC epoch. Spelled out with an explicit tzinfo rather
+# than derived from parsedate_to_datetime(), so the expected value stays fixed
+# no matter which timezone the test runner is in.
+FRI_EPOCH_UTC = datetime(2026, 12, 4, 9, 25, 49, tzinfo=timezone.utc).timestamp()
 
 GIT_LABELS = [
     {'key': 'git.url', 'value': 'https://github.com/red-hat-data-services/RHOAI-Build-Config'},
@@ -75,6 +89,33 @@ def make_tag(digest, last_modified=None, start_ts=None):
     if start_ts is not None:
         tag['start_ts'] = start_ts
     return tag
+
+
+@pytest.fixture
+def local_tz_skew():
+    """Run the test with the process timezone set to America/New_York.
+
+    Yields the signed number of seconds by which reading a naive datetime as
+    local time shifts it relative to reading it as UTC — i.e. exactly the error
+    the unfixed fallback made. America/New_York is UTC-5/-4, so the skew is
+    +14400 or +18000 and a naive value looks *newer* than it is.
+
+    A zero skew means the tz database lacks the zone and it resolved to UTC,
+    leaving nothing for these tests to detect; that is skipped rather than
+    allowed to pass vacuously.
+    """
+    if not hasattr(time, 'tzset'):
+        pytest.skip('time.tzset() is unavailable on this platform')
+    try:
+        with patch.dict(os.environ, {'TZ': 'America/New_York'}):
+            time.tzset()
+            skew = datetime(2026, 12, 4, 9, 25, 49).timestamp() - FRI_EPOCH_UTC
+            if skew == 0:
+                pytest.skip('tz database has no America/New_York; local time is still UTC')
+            yield skew
+    finally:
+        # os.environ is already restored here; re-read it into libc's tz state.
+        time.tzset()
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +158,7 @@ class TestTagSortKey:
         tag = make_tag(FRI_DIGEST, last_modified=FRI_LAST_MODIFIED)
         key = module.tag_sort_key(tag)
         assert isinstance(key, float)
-        assert key == parsedate_to_datetime(FRI_LAST_MODIFIED).timestamp()
+        assert key == FRI_EPOCH_UTC
 
     def test_parsed_last_modified_reflects_real_elapsed_time(self):
         """
@@ -222,6 +263,90 @@ class TestWeekdaySortRegression:
         second = make_tag(FRI_DIGEST, last_modified=FRI_LAST_MODIFIED)
         ordered = sorted([first, second], key=module.tag_sort_key, reverse=True)
         assert [t['manifest_digest'] for t in ordered] == [THU_DIGEST, FRI_DIGEST]
+
+
+# ---------------------------------------------------------------------------
+# Timezone independence of the last_modified fallback
+# ---------------------------------------------------------------------------
+class TestNaiveFallbackIsNormalisedToUtc:
+    """The fallback key must not move with the runner's timezone.
+
+    Quay stamps last_modified with "-0000", which RFC 2822 defines as "local
+    offset unknown" — so email.utils.parsedate_to_datetime() returns a *naive*
+    datetime, unlike the "+0000"/"GMT" spellings which come back tz-aware.
+    datetime.timestamp() resolves a naive value against the process's local
+    timezone, so the fallback key silently gained the local UTC offset on any
+    non-UTC runner. tag_sort_key() now pins naive results to UTC.
+    """
+
+    def test_fallback_matches_equivalent_start_ts_under_non_utc_tz(self, local_tz_skew):
+        """The headline guarantee: one instant, two spellings, one key."""
+        module = load_script_module()
+        fallback = make_tag(FRI_DIGEST, last_modified=FRI_LAST_MODIFIED)
+        epoch = make_tag(FRI_DIGEST, start_ts=FRI_EPOCH_UTC)
+
+        assert module.tag_sort_key(fallback) == module.tag_sort_key(epoch) == FRI_EPOCH_UTC
+
+    def test_pre_fix_key_drifted_by_the_local_offset(self, local_tz_skew):
+        """
+        Pins the defect. The old expression still shows the drift the fixture
+        measured; the fixed key does not.
+        """
+        module = load_script_module()
+        pre_fix_key = parsedate_to_datetime(FRI_LAST_MODIFIED).timestamp()
+        assert pre_fix_key == FRI_EPOCH_UTC + local_tz_skew, \
+            'precondition: the old naive key must drift under a non-UTC zone'
+
+        assert module.tag_sort_key(make_tag(FRI_DIGEST, last_modified=FRI_LAST_MODIFIED)) \
+            == FRI_EPOCH_UTC
+
+    def test_fallback_key_is_identical_under_utc_and_new_york(self, local_tz_skew):
+        """The same tag on two differently configured runners yields one key."""
+        module = load_script_module()
+        tag = make_tag(FRI_DIGEST, last_modified=FRI_LAST_MODIFIED)
+
+        new_york_key = module.tag_sort_key(tag)
+        with patch.dict(os.environ, {'TZ': 'UTC'}):
+            time.tzset()
+            utc_key = module.tag_sort_key(tag)
+        time.tzset()
+
+        assert new_york_key == utc_key
+
+    @pytest.mark.parametrize('spelling', [
+        'Fri, 04 Dec 2026 09:25:49 -0000',  # naive: what Quay actually sends
+        'Fri, 04 Dec 2026 09:25:49 +0000',  # tz-aware UTC
+        'Fri, 04 Dec 2026 09:25:49 GMT',    # tz-aware UTC
+    ])
+    def test_every_utc_spelling_gives_the_same_key(self, spelling, local_tz_skew):
+        """Quay's naive "-0000" must agree with the tz-aware spellings of UTC."""
+        module = load_script_module()
+        assert module.tag_sort_key(make_tag(FRI_DIGEST, last_modified=spelling)) == FRI_EPOCH_UTC
+
+    def test_real_offset_is_not_overwritten_by_the_utc_default(self, local_tz_skew):
+        """
+        Only *naive* results are pinned to UTC. "+0200" already carries an
+        offset and must keep it: two hours ahead on the clock is two hours
+        earlier on the epoch scale.
+        """
+        module = load_script_module()
+        plus_two = make_tag(FRI_DIGEST, last_modified='Fri, 04 Dec 2026 09:25:49 +0200')
+        assert module.tag_sort_key(plus_two) == FRI_EPOCH_UTC - 2 * 3600
+
+    def test_newer_start_ts_tag_outranks_older_fallback_tag(self, local_tz_skew):
+        """
+        The ordering consequence. The start_ts tag is genuinely one hour newer,
+        but the drifted fallback key used to be ~5 hours too large and sorted
+        the older tag first.
+        """
+        assert local_tz_skew > 3600, \
+            'precondition: the local offset must exceed the 1h gap to prove anything'
+        module = load_script_module()
+        older_fallback = make_tag(THU_DIGEST, last_modified=FRI_LAST_MODIFIED)
+        newer_epoch = make_tag(FRI_DIGEST, start_ts=FRI_EPOCH_UTC + 3600)
+
+        ordered = sorted([older_fallback, newer_epoch], key=module.tag_sort_key, reverse=True)
+        assert [t['manifest_digest'] for t in ordered] == [FRI_DIGEST, THU_DIGEST]
 
 
 # ---------------------------------------------------------------------------
@@ -339,3 +464,22 @@ class TestExtractionPicksNewestSignedTag:
         images = read_output_images(output)
         assert images['RELATED_IMAGE_ODH_OPERATOR_BUNDLE_IMAGE'] == \
             f'quay.io/rhoai/odh-operator-bundle@{THU_DIGEST}'
+
+    def test_newest_image_is_picked_on_a_non_utc_runner(self, tmp_path, local_tz_skew):
+        """
+        The same selection, end to end, on a runner that is not in UTC. Quay
+        lists an older fallback-only tag alongside a start_ts tag an hour
+        newer; the drifted fallback key used to win and pin the older image.
+        """
+        assert local_tz_skew > 3600, \
+            'precondition: the local offset must exceed the 1h gap to prove anything'
+        processor, module, output, _ = setup_snapshot_processor(tmp_path)
+        tags = [make_tag(THU_DIGEST, last_modified=FRI_LAST_MODIFIED),
+                make_tag(FRI_DIGEST, start_ts=FRI_EPOCH_UTC + 3600)]
+        install_fake_quay(module, tags, signed_digests={THU_DIGEST, FRI_DIGEST})
+
+        processor.get_all_latest_images()
+
+        images = read_output_images(output)
+        assert images['RELATED_IMAGE_ODH_OPERATOR_BUNDLE_IMAGE'] == \
+            f'quay.io/rhoai/odh-operator-bundle@{FRI_DIGEST}'

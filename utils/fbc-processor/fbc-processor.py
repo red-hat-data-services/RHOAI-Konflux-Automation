@@ -10,6 +10,7 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 import base64
 import sys
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 
 
@@ -19,6 +20,13 @@ def tag_sort_key(tag: dict) -> float:
     quay returns start_ts (epoch seconds) on tag entries; last_modified is an
     RFC 1123 string ("Fri, 04 Dec 2026 09:25:49 -0000") whose weekday prefix
     makes lexicographic comparison wrong across weekdays ("Thu" > "Fri").
+
+    RFC 2822 reads the "-0000" quay emits as "offset unknown", so
+    parsedate_to_datetime() hands back a *naive* datetime. .timestamp() would
+    then resolve it against the process's local timezone and shift the key by
+    the local UTC offset, which can order a fallback key against a start_ts key
+    incorrectly. Naive results are therefore pinned to UTC; a real offset
+    ("+0200") is already tz-aware and is left untouched.
     """
     ts = tag.get('start_ts')
     if ts is not None:
@@ -26,7 +34,10 @@ def tag_sort_key(tag: dict) -> float:
     lm = tag.get('last_modified', '')
     if lm:
         try:
-            return parsedate_to_datetime(lm).timestamp()
+            parsed = parsedate_to_datetime(lm)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
         except (KeyError, TypeError, ValueError):
             pass
     return 0.0
