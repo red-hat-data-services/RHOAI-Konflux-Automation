@@ -364,6 +364,7 @@ class snapshot_processor:
         print('latest_images', json.dumps(latest_images, indent=4))
 
         json.dump(latest_images, indent=4, fp=open(self.output_file_path, 'w'))
+        self.write_catalog_build_args()
 
     def generate_catalog_build_args(self, labels:dict):
         labels = {label['key']: label['value'] for label in labels if label['value']}
@@ -374,7 +375,32 @@ class snapshot_processor:
             elif key.endswith(self.GIT_URL_LABEL_KEY) or key.endswith(self.GIT_COMMIT_LABEL_KEY):
                 self.git_meta += f'{key.replace("-", "_").replace(".", "_").upper()}={value}\n'
 
-        with open(self.catalog_build_args_file_path, "w") as f:
+    def write_catalog_build_args(self):
+        """Fail-closed write of the catalog build args map.
+
+        The map feeds the FBC Dockerfile ARGs (the odh-*.git.* image
+        labels). Never let a run with failed git-label lookups destroy
+        the existing file: under registry API failures (403s, DNS
+        flakiness) nothing is collected and an unconditional write
+        truncates the map to zero bytes, which the update-catalog bot
+        then commits (rhoai-3.5 z-stream, 2026-12-18). Refuse to write
+        when nothing — or less than the existing file — was collected;
+        delete the file first if a deliberate shrink is intended.
+        """
+        new = self.git_meta.strip()
+        existing = ''
+        if os.path.exists(self.catalog_build_args_file_path):
+            with open(self.catalog_build_args_file_path) as f:
+                existing = f.read().strip()
+        if not new:
+            print('error: no git labels collected; refusing to truncate the catalog build args map')
+            sys.exit(1)
+        if existing and len(new) < len(existing):
+            print(f'error: refusing to shrink the catalog build args map '
+                  f'({len(new)} bytes collected < {len(existing)} existing); '
+                  'delete the file first if this is intentional')
+            sys.exit(1)
+        with open(self.catalog_build_args_file_path, 'w') as f:
             f.write(self.git_meta)
 
     def _build_reverse_repo_map(self):
@@ -462,6 +488,7 @@ class snapshot_processor:
 
         print('latest_images', json.dumps(latest_images, indent=4))
         json.dump(latest_images, indent=4, fp=open(self.output_file_path, 'w'))
+        self.write_catalog_build_args()
 
 
 BASE_URL = 'https://quay.io/api/v1'
